@@ -1,11 +1,12 @@
 import http.server
 import threading
+import time
 
 import pytest
 
 from gigatoken import Tokenizer
 from gigatoken._load.hf import load_hf_tokenizer
-from gigatoken._load.hub import get_hf_token, looks_like_repo_id
+from gigatoken._load.hub import get_hf_token, hub_file, looks_like_repo_id
 
 
 @pytest.mark.parametrize("name_or_path", ["openai-community/gpt2", "Qwen/Qwen2-1.5B-Instruct"])
@@ -97,6 +98,65 @@ def test_tokenizer_from_repo_id_downloads_into_cache(monkeypatch, tmp_path, hub_
     tokenizer = Tokenizer("openai-community/gpt2")
     assert tokenizer.decode(tokenizer.encode("Hello, world!")) == b"Hello, world!"
     assert len(requests) == 3, "second load must be served from the cache"
+
+
+def test_concurrent_downloads_of_one_file(monkeypatch, tmp_path):
+    """Threads of one process that miss the cache for the same file at the
+    same time each get the complete file, and none of them fails. The
+    endpoint trickles the body out so the downloads overlap, with the
+    threads started both together and mid-download of one another."""
+    data = bytes(range(1, 256)) * 256
+    commit = "b" * 40
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("x-repo-commit", commit)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            for start in range(0, len(data), 8192):
+                self.wfile.write(data[start : start + 8192])
+                self.wfile.flush()
+                time.sleep(0.02)
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    monkeypatch.delenv("HF_HUB_CACHE", raising=False)
+    monkeypatch.setenv("HF_HOME", str(tmp_path))
+    monkeypatch.setenv("HF_ENDPOINT", f"http://127.0.0.1:{server.server_address[1]}")
+
+    delays = [0.0, 0.0, 0.1, 0.1]
+    results: list[bytes | BaseException | None] = [None] * len(delays)
+
+    def fetch(index: int) -> None:
+        time.sleep(delays[index])
+        try:
+            # Read at once, as a loader would: the path must already hold
+            # the whole file when hub_file returns it.
+            results[index] = hub_file("org/name", "tokenizer.json").read_bytes()
+        except BaseException as e:  # noqa: BLE001
+            results[index] = e
+
+    threads = [threading.Thread(target=fetch, args=(i,)) for i in range(len(delays))]
+    try:
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    for result in results:
+        if isinstance(result, BaseException):
+            raise result
+        assert result == data
+    snapshot = tmp_path / "hub" / "models--org--name" / "snapshots" / commit
+    assert [p.name for p in snapshot.iterdir()] == ["tokenizer.json"], "temp files left behind"
+    assert (snapshot / "tokenizer.json").read_bytes() == data
 
 
 def test_tokenizer_from_repo_id_cache_fast_path(monkeypatch, tmp_path, gpt2_tokenizer_path):

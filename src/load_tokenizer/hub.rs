@@ -14,6 +14,7 @@ use eyre::{Context, Result, bail};
 use std::fmt;
 use std::io;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Filename suffixes of local tokenizer files (tokenizer.json contents and
 /// raw sentencepiece models — the formats the hf loader reads from disk).
@@ -269,8 +270,17 @@ fn download_into_cache(repo_type: RepoType, repo_id: &str, filename: &str, revis
     std::fs::create_dir_all(dir).wrap_err_with(|| format!("creating {}", dir.display()))?;
 
     // Stream to a sibling temp file, then rename: concurrent downloaders
-    // race benignly and readers never observe a partial file.
-    let tmp = dir.join(format!(".{}.{}.tmp", target.file_name().unwrap().to_string_lossy(), std::process::id()));
+    // race benignly and readers never observe a partial file. The temp name
+    // is unique per call (process id plus a per-process counter), so
+    // downloaders of the same file never write through one another's temp
+    // file, whether they are other processes or other threads of this one.
+    static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
+    let tmp = dir.join(format!(
+        ".{}.{}.{}.tmp",
+        target.file_name().unwrap().to_string_lossy(),
+        std::process::id(),
+        NEXT_TMP.fetch_add(1, Ordering::Relaxed)
+    ));
     let result = (|| -> Result<()> {
         let mut file = std::fs::File::create(&tmp)?;
         io::copy(&mut response.body_mut().as_reader(), &mut file)?;
