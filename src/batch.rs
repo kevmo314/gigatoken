@@ -694,7 +694,7 @@ impl WorkerPool {
     /// given pool: forks are cached per slot and never compared against
     /// `proto` again, so a mutated (or different) prototype yields stale
     /// workers for already-filled slots (see the type-level invariant).
-    fn with_worker<R>(
+    pub(crate) fn with_worker<R>(
         &self,
         proto: &Tokenizer,
         expected_bytes: usize,

@@ -39,8 +39,9 @@ use pyo3::pybacked::{PyBackedBytes, PyBackedStr};
 use pyo3::types::{PyBytes, PyDict, PyList};
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Mutex;
 
-#[pyclass]
+#[pyclass(frozen)]
 struct BPETokenizer {
     tokenizer: Tokenizer,
     workers: WorkerPool,
@@ -99,16 +100,19 @@ impl BPETokenizer {
         })
     }
 
-    /// Encode a single document (str or bytes) with the main tokenizer,
+    /// Encode a single document (str or bytes) with a pooled worker,
     /// whose pretoken cache persists across calls.
     fn encode<'py>(
-        &mut self,
+        &self,
         py: Python<'py>,
         input: Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyArray1<u32>>> {
         let input = extract_doc(&input)?;
         let (mut ids, mut lens) = (Vec::new(), Vec::new());
-        encode_into(&mut self.tokenizer, input.as_bytes(), &mut ids, &mut lens);
+        let doc = input.as_bytes();
+        self.workers.with_worker(&self.tokenizer, doc.len(), |tokenizer| {
+            encode_into(tokenizer, doc, &mut ids, &mut lens)
+        });
         Ok(ids.into_pyarray(py))
     }
 
@@ -257,11 +261,11 @@ impl BPETokenizer {
     }
 
     /// Cached pretoken entries on the single-document `encode` path's
-    /// tokenizer (batch workers keep their own caches): grows as text is
+    /// worker (the first idle one; each worker has its own): grows as text is
     /// encoded, drops back toward vocab-seed level when a budgeted cache
     /// wipes (see gigatoken.set_max_cache_bytes).
     fn cache_entries(&self) -> usize {
-        self.tokenizer.cache_entries()
+        self.workers.with_worker(&self.tokenizer, 0, |tokenizer| tokenizer.cache_entries())
     }
 
     fn __repr__(&self) -> PyResult<String> {
@@ -269,12 +273,13 @@ impl BPETokenizer {
     }
 }
 
-#[pyclass]
+#[pyclass(frozen)]
 struct SentencePieceTokenizer {
     tokenizer: bpe::SentencePieceBPE,
     /// Pretoken cache + scratch for single-document `encode`, persisting
     /// across calls (parallel paths use per-worker states instead).
-    state: bpe::sentencepiece::EncodeState,
+    /// Idle ones, last used last: concurrent encodes each take their own.
+    states: Mutex<Vec<bpe::sentencepiece::EncodeState>>,
 }
 
 impl SentencePieceTokenizer {
@@ -337,7 +342,18 @@ impl SentencePieceTokenizer {
         let tokenizer = bindings::cache::apply_max_cache_bytes_sp(model);
         let state =
             bpe::sentencepiece::EncodeState::with_budget(tokenizer.max_cache_bytes());
-        Self { tokenizer, state }
+        Self { tokenizer, states: Mutex::new(vec![state]) }
+    }
+
+    /// Run `f` on an idle single-document state, or a new one if all are in use.
+    fn with_state<R>(&self, f: impl FnOnce(&mut bpe::sentencepiece::EncodeState) -> R) -> R {
+        let idle = self.states.lock().unwrap().pop();
+        let mut state = idle.unwrap_or_else(|| {
+            bpe::sentencepiece::EncodeState::with_budget(self.tokenizer.max_cache_bytes())
+        });
+        let result = f(&mut state);
+        self.states.lock().unwrap().push(state);
+        result
     }
 }
 
@@ -412,7 +428,7 @@ impl SentencePieceTokenizer {
     /// Encode a single document (str or UTF-8 bytes), with a pretoken cache
     /// that persists across calls.
     fn encode<'py>(
-        &mut self,
+        &self,
         py: Python<'py>,
         input: Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyArray1<u32>>> {
@@ -427,10 +443,11 @@ impl SentencePieceTokenizer {
             }
         };
         let mut ids: Vec<u32> = Vec::new();
-        self.tokenizer
-            .encode_raw_cb(&mut self.state, text, &mut |tokens| {
+        self.with_state(|state| {
+            self.tokenizer.encode_raw_cb(state, text, &mut |tokens| {
                 ids.extend(tokens.iter().map(|&t| u32::from(t)))
-            });
+            })
+        });
         Ok(ids.into_pyarray(py))
     }
 
@@ -476,15 +493,16 @@ impl SentencePieceTokenizer {
     }
 
     fn encode_no_normalize<'py>(
-        &mut self,
+        &self,
         py: Python<'py>,
         input: &str,
     ) -> PyResult<Bound<'py, PyArray1<u32>>> {
         let mut ids: Vec<u32> = Vec::new();
-        self.tokenizer
-            .encode_normalized_cb(&mut self.state, input, &mut |tokens| {
+        self.with_state(|state| {
+            self.tokenizer.encode_normalized_cb(state, input, &mut |tokens| {
                 ids.extend(tokens.iter().map(|&t| u32::from(t)))
-            });
+            })
+        });
         Ok(ids.into_pyarray(py))
     }
 
@@ -496,7 +514,7 @@ impl SentencePieceTokenizer {
     /// Cached unit entries on the single-document `encode` path's state
     /// (batch encoders are per-call); see `BPETokenizer.cache_entries`.
     fn cache_entries(&self) -> usize {
-        self.state.cache_size()
+        self.states.lock().unwrap().last().map_or(0, |state| state.cache_size())
     }
 
     fn __repr__(&self) -> PyResult<String> {
