@@ -43,6 +43,26 @@ jobs:
           manylinux: ${{ matrix.manylinux }}
           args: --release --locked --out dist --compatibility pypi
 
+      # Free-threaded CPython cannot load abi3 wheels, so it gets a wheel of
+      # its own: for a free-threaded interpreter pyo3 ignores the abi3
+      # feature and builds against the version-specific ABI. maturin needs
+      # that interpreter to build for; the manylinux containers ship one,
+      # the Windows runners do not.
+      - name: Set up free-threaded Python
+        if: runner.os == 'Windows'
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.14t"
+
+      - name: Build free-threaded wheel
+        uses: PyO3/maturin-action@3e2bdf6ba6453a61e649744019b8a2d906c7eb38 # v1.51.0
+        with:
+          maturin-version: v1.14.1
+          rust-toolchain: nightly
+          target: ${{ matrix.target }}
+          manylinux: ${{ matrix.manylinux }}
+          args: --release --locked --out dist --compatibility pypi --interpreter python3.14t
+
       - name: Upload wheel
         uses: actions/upload-artifact@v4
         with:
@@ -118,6 +138,7 @@ jobs:
           - "3.12"
           - "3.13"
           - "3.14"
+          - "3.14t"
         # actions/setup-python has no CPython 3.10 Windows ARM64 runtime.
         exclude:
           - platform: windows-aarch64
@@ -154,3 +175,4 @@ jobs:
           python -m pip install --only-binary=:all: numpy awkward
           python -m pip install --no-index --find-links dist gigatoken
           python -c 'import gigatoken; tokens = list(gigatoken.pretokenizer(b"Hello, world!")); assert b"".join(tokens) == b"Hello, world!", tokens'
+          python -W error::RuntimeWarning -c 'import sys, sysconfig, gigatoken; assert not (sysconfig.get_config_var("Py_GIL_DISABLED") and sys._is_gil_enabled()), "importing gigatoken enabled the GIL"'
